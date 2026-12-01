@@ -34,6 +34,16 @@ load_dotenv()
 # =============================================================================
 
 
+from bs4 import BeautifulSoup
+from rank_bm25 import BM25Okapi
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from functools import lru_cache
+
+# Each successive variant changes one component.
+VARIANT = os.getenv('HW4_VARIANT', 'V5')
+LEVEL = ['B0','V1','V2','V3','V4','V5'].index(VARIANT)
+
+
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
 
@@ -43,7 +53,24 @@ def table_to_text(table_html: str) -> str:
     LLM here.
     """
     ### YOUR CODE HERE
-    return ""
+    soup = BeautifulSoup(table_html, 'html.parser')
+    caption = soup.find('caption')
+    lines = [caption.get_text(' ', strip=True)] if caption else []
+    rows = [[c.get_text(' ', strip=True) for c in r.find_all(['th','td'], recursive=False)]
+            for r in soup.find_all('tr')]
+    if not rows:
+        return '\n'.join(lines)
+    headers = rows[0]
+    for row in rows[1:]:
+        if not row:
+            continue
+        parts = [f'{h}: {v}' for h,v in zip(headers[1:],row[1:])]
+        line = row[0] + ' | ' + ' | '.join(parts)
+        if len(line) <= 400:
+            lines.append(line)
+        else:
+            lines.extend(row[0] + ' | ' + p for p in parts)
+    return '\n'.join(lines)
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -53,7 +80,57 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
     ### YOUR CODE HERE
-    return []
+    soup = BeautifulSoup(html, 'html.parser')
+    h1 = soup.find('h1')
+    company = re.sub(r'\s*\([^)]*\)\s*$', '', h1.get_text(' ',strip=True)) if h1 else ''
+    head = soup.get_text(' ', strip=True)[:2000]
+    patterns = [('annual_report', r'Annual Report\s+(20\d{2})'),
+                ('earnings_call', r'(20\d{2})\s+Earnings Conference Call'),
+                ('research_report', r'FY\s*(20\d{2})\s+results review')]
+    matches = [(m.start(), typ, int(m.group(1))) for typ,pat in patterns if (m:=re.search(pat,head,re.I))]
+    _, typ, year = min(matches) if matches else (0,'annual_report',None)
+    meta = dict(source=file_name, company=company, fiscal_year=year, doc_type=typ)
+    splitter = RecursiveCharacterTextSplitter(chunk_size=MAX_CHUNK_CHARS, chunk_overlap=150)
+    if LEVEL == 0:
+        texts = splitter.split_text(soup.get_text(' ',strip=True))
+    elif LEVEL == 1:
+        for table in soup.find_all('table'):
+            table.replace_with('\n'+table_to_text(str(table))+'\n')
+        texts = splitter.split_text(soup.get_text(' ',strip=True))
+    else:
+        texts = []
+        section = ''
+        buf = []
+        def flush():
+            if buf:
+                texts.extend(splitter.split_text('\n'.join(([section] if section else [])+buf)))
+                buf.clear()
+        for tag in soup.find_all(['h1','h2','h3','p','li','table','div']):
+            if tag.find_parent('table') or (tag.name=='div' and tag.find(['h1','h2','h3','p','li','table','div'])):
+                continue
+            if tag.name in ['h1','h2','h3']:
+                flush(); section=tag.get_text(' ',strip=True); buf.append(section)
+            elif tag.name=='table':
+                flush()
+                content=table_to_text(str(tag)).splitlines()
+                caption=content[0] if tag.find('caption') and content else ''
+                rows=content[1:] if caption else content
+                prefix='\n'.join(x for x in [section,caption] if x)
+                block=prefix
+                for row in rows:
+                    if len(block)+len(row)+1>MAX_CHUNK_CHARS:
+                        texts.extend(splitter.split_text(block)); block=prefix
+                    block += '\n'+row
+                if block.strip(): texts.extend(splitter.split_text(block))
+            else:
+                buf.append(tag.get_text(' ',strip=True))
+        flush()
+        # Preserve text from other HTML elements as well (metadata and prose).
+        for table in soup.find_all('table'):
+            table.replace_with('\n'+table_to_text(str(table))+'\n')
+        texts.extend(splitter.split_text(soup.get_text(' ',strip=True)))
+    return [Document(page_content=t,metadata=meta.copy()) for t in dict.fromkeys(texts) if t.strip()]
+
 
 
 def parse_query(question: str) -> dict:
@@ -62,7 +139,20 @@ def parse_query(question: str) -> dict:
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
     ### YOUR CODE HERE
-    return {}
+    prompt = '''Extract JSON only with keys companies (list of all companies asked about, including unknown companies, but excluding brokers and auditors), fiscal_year (integer year explicitly asked about or null), doc_type (annual_report, earnings_call, research_report). Broker ratings, target prices, estimates and forecasts use research_report unless explicitly about an earnings call. Preserve the company names as asked. Question: ''' + question
+    raw = str(make_llm(max_tokens=256).invoke(prompt).content)
+    try:
+        result=json.loads(raw[raw.index('{'):raw.rindex('}')+1])
+        if isinstance(result.get('companies'),str): result['companies']=[result['companies']]
+        return result
+    except (ValueError,TypeError):
+        years=re.findall(r'20\d{2}',question)
+        return dict(companies=[], fiscal_year=int(years[0]) if years else None, doc_type='annual_report')
+
+
+def _tokens(text: str) -> list[str]:
+    return text.lower().split()
+
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -71,7 +161,8 @@ def build_index(chunks: list[Document]) -> Any:
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
     ### YOUR CODE HERE
-    return None
+    return {'chunks':chunks, 'bm25':BM25Okapi([_tokens(c.page_content) for c in chunks]) if chunks else None}
+
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -80,7 +171,45 @@ def retrieve(index: Any, question: str) -> list[Document]:
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
     ### YOUR CODE HERE
-    return []
+    chunks=index['chunks']
+    if not chunks: return []
+    scores=index['bm25'].get_scores(_tokens(question))
+    ranked=sorted(range(len(chunks)),key=lambda i: scores[i],reverse=True)
+    if LEVEL < 3: return [chunks[i] for i in ranked[:5]]
+    query=parse_query(question)
+    companies=[company_key(x) for x in query.get('companies',[]) if x]
+    year=as_year(query.get('fiscal_year'))
+    typ=query.get('doc_type','annual_report')
+    def candidates(company):
+        ids=[i for i in ranked if (not company or company_key(chunks[i].metadata['company'])==company) and chunks[i].metadata['doc_type']==typ]
+        if year is not None:
+            def covers(i):
+                y=chunks[i].metadata['fiscal_year']
+                if y is None: return False
+                if typ=='annual_report': return year in (y,y-1)
+                if typ=='research_report': return y-1<=year<=y+2
+                return year in (y,y+1)
+            ids=[i for i in ids if covers(i)]
+        return ids
+    groups=[candidates(c) for c in (companies or [''])]
+    if LEVEL>=5 and any(not g for g in groups): return []
+    if LEVEL==3:
+        allowed=set(i for g in groups for i in g)
+        selected=[i for i in ranked if i in allowed][:5] or ranked[:5]
+    else:
+        selected=[]
+        for offset in range(5):
+            for group in groups:
+                if offset<len(group) and group[offset] not in selected and len(selected)<5:
+                    selected.append(group[offset])
+        if not selected: selected=ranked[:5]
+    result=[chunks[i] for i in selected]
+    if LEVEL>=5:
+        prompt='Determine whether the supplied evidence explicitly supports answering the question for every requested company and period. Prior-year table columns and explicitly labelled forecasts are valid. Do not answer the question. Return YES if supported, NO if not.\nQuestion: '+question+'\nEvidence:\n'+format_context(result)
+        verdict=str(make_llm(max_tokens=16).invoke(prompt).content).strip().upper()
+        if verdict.startswith('NO'): return []
+    return result
+
 
 
 # =============================================================================
